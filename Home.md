@@ -4,7 +4,7 @@ Here we'll describe some of the core data structures used in CPR and highlight s
 
 Overview:
 
-- [Data Sources](https://github.com/calico/Open-CPR/wiki/Data-Sources)
+- [Data Sources](https://github.com/shackett/Open-CPR/wiki/Data-Sources)
 
 Data Structures:
 
