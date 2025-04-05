@@ -1,117 +1,44 @@
-# CPR Graphs
+CPR's molecular graphs let us answer biological questions using classical approaches in network analysis. This is straight-forward because a `cpr_graph` is really just an `igraph` graph object which we can directly work with as a network. Beyond this, we have built upon these low-level operations with abstractions which translate common biological questions into network-based operations and return outputs which are suitable for downstream analysis.
 
-SBML_dfs encode the underlying components and interactions in a molecular pathway but since they are relational database they are a poor data structure for exploring connections between molecules which participate in different reactions. Molecules (genes, proteins, small molecules, drugs) may be "nearby" each other by virtue of their interaction with similar molecules but this proximity is obscured without proper approaches to survey the web of molecular interactions. The key to efficiently exploring relations on this web is treating pathways as graphical networks. In CPR, we do this by first translating a `sbml_dfs` object into a `cpr_graph` which is really just an `igraph` network with some required edge and vertex attributes.
+In this page we'll highlight some of these abstractions, providing both examples of questions that we may address with an approach as well as an overview of its key algorithms.
 
-[Exploring Molecular Relationships as Networks](https://github.com/shackett/Open-CPR/wiki/Exploring-Molecular-Relationships-as-Networks) provides an overview for how a `cpr_graph` can be used within CPR. Here, we will focus on the process of translating an `sbml_dfs` object into a `cpr_graph`.
+## Shortest Paths
 
-## Creating a CPR Graph
+*Could X regulate Y? If so, then how?*
 
-An sbml_dfs object can be translated into a cpr_graph using `network.process_cpr_graph`:
+This is a pretty straight-forward operation on a graph since we are trying to just solve a weighted shortest-paths problem. 
 
-```python
-network.process_cpr_graph(
-    sbml_dfs: sbml.SBML_dfs,
-    reaction_graph_attrs: dict = dict(),
-    directed: bool = True,
-    graph_type: str = "bipartite",
-    weighting_strategy: str = "unweighted",
-    verbose: bool = False,
-) -> ig.Graph:
-```
+## Mechanism Matching
 
-This function primarily carries out two steps:
+*Which Xs could regulate Ys? If so, then how?*
 
-1. It first calls `network.igraph_network` to define the edges (links as reaction species) interconnecting vertices (compartmentalized species and reactions), and then turns variables from the `sbml_dfs` object as attributes of igraph vertices and edges.
+This question is very similar to the shortest-paths formulation but it is really just applying the question at scale. The mechanism matching abstraction provides a means of comparing an edgelist of upstream-downstream pairs to evaluate which matches are supported either as `direct` or `indirect` regulatory interactions. Direct relationships may be a TF binding to a target gene findings which can be trivially found from the `reaction_species` of individual reactions. Indirect relationships in contrast involve solving a bunch of shortest paths problems. We could do this through repeated application of the shortest paths approaches but it would be quite slow. Instead, we can pre-calculate which molecules are connected in less than N steps (i.e., entries with a non-zero connection when we raise the adjacency matrix to the Nth power), or with a path weight less than X, and only look at these entries.
 
-```python
-cpr_graph = network.igraph_network(
-    sbml_dfs,
-    reaction_graph_attrs,
-    directed=directed,
-    graph_type=graph_type
-)
-```
+## Neighborhoods
 
-2. Weights are then added to the network with `network.add_graph_weights`.
+*What are X's closest relatives? What are its main regulators? What are its primary targets*
 
-```python
-weighted_cpr_graph = network.add_graph_weights(
-    cpr_graph=cpr_graph,
-    reaction_attrs=reaction_attrs,
-    weighting_strategy=weighting_strategy
-)
-```
+The neighborhood approaches look for the molecules most closely connected to a focal node and filters to these nodes to induce a subgraph which will only retain edges connecting neighbors and/or the focal node. 
 
-The parameters for these reactions are useful for understanding the underlying algorithms and the different flavors of networks that can be constructed:
+These could be those that are:
+- `upstream`: The N molecules with the smallest path weight treating the focal node as a destination.
+- `downstream`: The N molecules with the smallest path weight treating the focal node as the source.
+- `bowtie`: Union of a `upstream` and `downstream` networks. 
 
-- `reaction_graph_attrs`: this optional dictionary can be used to specify quantitative variables in the sbml_dfs' `reactions_data` that should be added as edge attributes. This is particularly useful for using "belief" for individual network sources and edge weights that can favor the usage over high-confidence over dubious interactions.
-- `directed`: One of the benefits of using mechanistic sources like Reactome and TRRUST is that reaction_species implicitly define regulators which are "upstream" of molecules that they can modulate. If directed is True then his asymmetry will be preserved for reactions where `is_reversible = False`.
-- `graph_type`: This defines the algorithm to use when translating the molecular relationships in the `sbml_dfs` into edges which dictate the topology of the network.
-- `weighting_strategy`: This defines how to approach weighting a network given that edges may be from different sources with distinct attributes.
+When using an undirected graph, the downstream option is selected since there is no way to differentiate a focal node's regulators and downstream effects.
 
-## Understanding `network.igraph_network`
+To create these neighborhoods, we identify the *K* neighbors with the lowest path weight (sum of edge weights in a weighted network; # of edges in an unweighted one) by solving the weighted shortest paths problems for all compartmentalized species nodes. (When there are ties we retain all species with a score which would put them in the top *K* so their may be more than *K* entries especially if edge weights are not used. We then identify reactions interconnecting these neighbors (we don't do this in the initial search to speed things up). Next, we create an induced subgraph where the vertices are the focal node, its molecular neighbors, and reactions interconnecting them, while the only edges retained are those connecting pairs of the aforementioned vertices.
 
-The primary steps in creating an unweighted igraph network from a `sbml_dfs` object in `network.igraph_network` are:
+## Network Propagation
 
-1. Use one of the "graph_type" algorithm to translate `sbml_dfs` into an edgelist.
-2. use `network._augment_network_edges` to add reversibility and other metadata (e.g., attributes defined in _reaction_graph_attrs_) to the graph.
-3. If a directed network is desired, reverse edges using `network._reverse_network_edges` so that reversible edges are present in both a 'forward' and 'reverse' direction.
-4. De-duplicate edges with the same (from, to) pairs.
-5. Export results as an igraph `Graph` object.
+*What pathways connect a set of genes or metabolites?*
 
-Most of these steps are relatively straightforward, but I'll further elaborate on the two existing "graph_type" algorithms because they have a major impact on subsequent applications, and because one of the algorithms (the regulatory graph representation) is a Calico innovation.
+Here, the general problem statement is that we have some signals associated with multiple vertices in our network. These could be a discrete values such as whether a vertices are hits in a screen, or numeric measures such as the significance in a differential expression analysis (e.g., -log10-pvalue). To interpret these signals we want to connect them into interpretable circuits. To do this, we can use network propagation approaches to smooth signals across a network. The primary algorithm CPR leverages for this purpose is Personalized PageRank (PPR).
 
-### Graph Types
+The original PageRank algorithm developed by Larry Page and Sergey Brin was the first innovation enabling Google's success in web search (and ultimately leading to its sister companies like Calico :) PageRank used the patterns of how websites linked to one another to identify sites which were the most highly referenced by other sites. To do this we can choose an arbitrary vertex, randomly walk on the directed graph to its neighbors, and with some probability in each step we cease the walk and reinitialize the walk at another random vertex. Repeating this many times highlights the vertices which are frequently visited. In practices, this intuition is implemented as an algorithm which is blindingly fast and implemented in all standard graph libraries so it can be applied to arbitrary graphs. If we were to apply PageRank to molecular networks then the vertices that we'd identify would tend to be those which are hubs interconnecting many processes (e.g., p53).
 
-Translating reactions into edges in a graph proceeds on a reaction-by-reaction basis and essentially involves translating the role of molecular species in a reaction (governed by their SBO term) into relationships between molecular species (and generally a vertex for the reaction itself) as directed edges a graph.
+But, if we are interested in the vertices which interconnect just a subset of vertices then we can *personalize* the network by changing the vertices that are visiting during a random reset. In this variant of PageRank, PPR, we provide a probability mass function (PMF) describing the reset probabilities of each vertex. By customizing the PMF we can tailor the PPR algorithm to identify common patterns across biological signals. For example, if we wanted to interpret common patterns across 100 genes impacted by a CRISPR screen we could set the reset probability of these genes' vertices as 1/100, while all other vertices would have a reset probability of zero.
 
-Its helpful to also call out that their are essentially two separate conventions for describing reactions:
+This blog by [Stefan Weigert](https://www.r-bloggers.com/2014/04/from-random-walks-to-personalized-pagerank/) does a nice job of discussing the math and intuition behind PPR. Though, I feel like this gif already goes a long way in showing how information propagates from a set of vertices (one in this case) to its neighbors:
 
-- **Mechanistic** reactions: the goal here is to capture the underlying mechanism of a reaction through transformation of molecules mediated by catalysts and regulators. Reaction species can have a variety of roles and stoichiometry can describe molecules' consumption and production. 
-
-- **Interaction** reactions: these reactions always involve exactly two molecular species and can capture protein-protein, genetic, or any other form of undirected interaction.
-
-<img src="https://github.com/user-attachments/assets/587c1395-a795-481f-98e9-a97b85fdee75" width="300">
-
-While, mechanistic reaction's translation into a graph depends on the exact `graph_type`, interactions are always translated into edges in the same way - two molecules (e.g., M1 and M2) are directly linked (without including a reaction vertex). For an undirected graph, a single edge is created (M1 - M2), while a directed graph encodes interactions with two edges one pointing from M1 -> M2 and another pointing from M2 -> M1. (The reason we drop the reaction vertex for interactions is because it greatly shrinks the number of vertices in a final graph thereby both improving the legibility of visualizations and speeding up network-based search and layout methods.)
-
-#### Bipartite
-
-We generally treat genome-scale metabolic models as bipartite graphs where metabolites are connected to reactions and reactions are connected by metabolites but metabolites are not directly connected to other metabolites and reactions are not directly connected to other reactions. (Note, that this convention will be violated if their are "interaction" reactions in the graph since they directly connect pairs of molecules to one another.)
-
-We can translate a reaction specification into a bipartite graph by creating edges between reaction species and reactions as follows: 
-
-<img src="https://github.com/user-attachments/assets/3978d27d-73e4-4b5b-b593-0020b51a1835" width="300">
-
-#### Hierarchical Networks
-
-The idea behind hierarchical networks is that there are some roles in a reaction which are above others in the chain of causality. The reason for this will be made clear when discussing the `regulatory` graph_type which is the most appropriate graph_type for representing regulatory relationships and the flow of information on a graph. But, there are other cases where a different hierarchy than the one presented in the regulatory graph may be appropriate (right now just the `surrogate` layout). In either case, a network is created with a specified hierarchy but the actual algorithmic implementation of how the levels of a hierarchy are translated into edges in a graph is shared across all hierarchical networks.
-
-##### Regulatory
-
-One problem with the `bipartite` graph described above is that activator, inhibitors, enzymes (i.e., catalysts), and substrates are all upstream of reactions but they are otherwise unconnected from each other. If we were using a directed network there would be no connection between an allosteric activator and the enzyme that it activates. The regulatory network addresses this failure of the bipartite network by regulators above catalysts and catalysts above substrates. If there are multiple molecules at a given level then they are the daughters of all of the molecules a level above them in the hierarchy, and the mothers of those a level below them in the hierarchy. If some levels in the hierarchy are missing (e.g., if there is no substrates) then that level of the hierarchy is excluded and connections are made between adjacent layers which are defined for the reaction.
-
-<img src="https://github.com/user-attachments/assets/2574eca5-21f6-4639-bdb3-71cb594e4293" width="300">
-
-##### Surrogate
-
-The surrogate layout is very similar to the hierarchical layout but substrates swapped with catalysts in the network layout. This doesn't make sense from a regulatory perspective; substrates are not modifying their enzyme. But, from a network layout perspective it may make sense.
-
-<img src="https://github.com/user-attachments/assets/3455ffbe-157c-496b-aca8-5f90719363f7" width="300">
-
-## Adding quantitative information
-
-To create and effectively use graphs we often need to association various quantitative attributes with species and/or reactions.
-
-Reaction attributes allow us to store information about individual interactions which may relate to their function (e.g., estimated metabolic fluxes), their plausibility (e.g., STRING belief weights), or any other property (e.g., whether a genetic perturbation in IDEA is thought to be direct or indirect).
-
-Species attributes allow us to connect gene-, metabolite-, or drug-level results to our pathway so that this information can be propagated to the vertices of a graph enable applications like [network propagation](https://github.com/shackett/Open-cpr/wiki/Exploring-Molecular-Relationships-as-Networks#network-propagation).
-
-### Creating a weighted network
-
-Understanding network.add_graph_weights
-
-
-### Adding vertex weights
-
-To interpret data using network representations we need to mount our high-dimensional data onto a network. In CPR, we approach this use case by first adding species- and/or reaction-level information to an `sbml_dfs` object by matching the systematic identifiers of a source dataset to the species and/or reaction systematic identifiers in our network.
+![personalized pagerank gif](https://1.bp.blogspot.com/-5DGkqiLF87U/Uzqm0Vah16I/AAAAAAAABIE/aPgVRreUvts/s1600/g4.gif)
